@@ -1,0 +1,2 @@
+קובץ דמה לבדיקת זרימת commit ו-push ל-GitHub.
+Dummy file to test the commit and push workflow.
