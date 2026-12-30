@@ -9,7 +9,7 @@
  *  - Money is stored as integer agorot.
  *
  * Demo seed (test values only — see README.md):
- *  staff: owner 1234, employee 0000 · customers: משה כהן 1111, רחל לוי 2222, יוסי מזרחי 3333
+ *  staff: owner 1234, employee 0000 · customers: משה כהן 1111, רחל לוי 2222, יוסי מזרחי 3333, דנה אברהם 4444
  */
 
 const STORE_KEY = 'pinkas.v1';
@@ -66,20 +66,22 @@ async function makePinRecord(pin) { const salt = newSalt(); return { salt, pinHa
 async function checkPin(rec, pin) { return (await hashPin(pin, rec.salt)) === rec.pinHash; }
 
 /* ================= data ================= */
-function load() { try { const raw = localStorage.getItem(STORE_KEY); return raw ? JSON.parse(raw) : null; } catch { return null; } }
+const upgrade = (d) => { d.donations ??= []; return d; }; // data saved before the help fund existed
+function load() { try { const raw = localStorage.getItem(STORE_KEY); return raw ? upgrade(JSON.parse(raw)) : null; } catch { return null; } }
 function save() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); }
   catch { toast('שגיאה בשמירה – הפעולה לא נשמרה', 'err'); throw new Error('save failed'); }
 }
 
 async function seed() {
-  const d = { version: 1, users: [], customers: [], txns: [], audit: [] };
+  const d = { version: 1, users: [], customers: [], txns: [], donations: [], audit: [] };
   d.users.push({ id: uid(), name: 'בעל המכולת', role: 'owner', ...(await makePinRecord('1234')) });
   d.users.push({ id: uid(), name: 'עובד/ת קופה', role: 'employee', ...(await makePinRecord('0000')) });
   const demo = [
     ['משה כהן', '0521234567', 50000, '1111'],
     ['רחל לוי', '0549876543', null, '2222'],
     ['יוסי מזרחי', '0505551234', 30000, '3333'],
+    ['דנה אברהם', '0535557788', null, '4444'],
   ];
   for (const [name, phone, creditLimit, pin] of demo) {
     d.customers.push({ id: uid(), name, phone, creditLimit, failed: 0, locked: false, createdAt: Date.now() - 30 * 864e5, ...(await makePinRecord(pin)) });
@@ -93,6 +95,7 @@ async function seed() {
   add(0, 'debt', 12000, 9); add(0, 'debt', 4550, 4); add(0, 'payment', 10000, 2); add(0, 'debt', 8790, 1);
   add(1, 'debt', 23400, 6); add(1, 'debt', 6200, 3);
   add(2, 'debt', 3500, 5); add(2, 'payment', 3500, 1);
+  add(3, 'debt', 21000, 12); add(3, 'debt', 13000, 7);
   d.audit.push({ id: uid(), at: now, userId: owner, action: 'seed', details: 'נתוני הדגמה נטענו' });
   return d;
 }
@@ -121,6 +124,7 @@ const ACTION_LABEL = {
   txn_override: 'עסקה ללא PIN (Override)', txn_cancelled: 'ביטול עסקה', txn_cancel_override: 'ביטול עסקה (Override)',
   pin_reset: 'איפוס PIN', pin_failed: 'PIN שגוי', customer_locked: 'לקוח ננעל', credit_override: 'חריגת תקרה',
   credit_limit_changed: 'שינוי תקרה', reminder_attempt: 'תזכורת SMS',
+  gift_created: 'עזרה בסתר', donation_created: 'תרומה לקופה', donation_cancelled: 'ביטול תרומה',
 };
 
 /* ================= navigation ================= */
@@ -141,7 +145,7 @@ document.addEventListener('keydown', (e) => {
 function shell(active, body) {
   const u = me();
   const tabs = [['home', 'קופה'], ['recent', 'עסקאות אחרונות'], ['customers', 'לקוחות']];
-  if (isOwner()) tabs.push(['report', 'דוח יתרות'], ['audit', 'יומן פעולות']);
+  if (isOwner()) tabs.push(['fund', 'עזרה בסתר'], ['report', 'דוח יתרות'], ['audit', 'יומן פעולות']);
   app.innerHTML = `
     <header class="topbar">
       <div class="brand"><img src="icon.svg" alt="">פנקס</div>
@@ -361,7 +365,7 @@ VIEWS.amount = () => {
   shell('home', `
     <button class="back" data-back>→ חזרה לחיפוש</button>
     <div class="cust-chip"><span class="avatar">${esc(initials(c.name))}</span>
-      <div style="flex:1"><div style="font-weight:800;font-size:20px">${esc(c.name)}</div>
+      <div style="flex:1"><div style="font-weight: 700;font-size:20px">${esc(c.name)}</div>
       <div class="sub" style="color:var(--muted);font-size:14px">···<span class="num">${esc(last4(c.phone))}</span> · יתרה <span class="num">${fmt(prev)}</span>${c.creditLimit != null ? ` · תקרה <span class="num">${fmt(c.creditLimit)}</span>` : ''}</div></div>
       <button class="btn sm" data-details>פרטים</button></div>
     <div class="seg" role="tablist">
@@ -436,14 +440,15 @@ VIEWS.amount = () => {
 };
 
 /* ---------- customer-facing confirmation (5.2.3–5.2.5, BR-01, BR-04) ---------- */
-function commitTxn(c, { type, amount, approval, overLimit }) {
+function commitTxn(c, { type, amount, approval, overLimit, gift }) {
   const t = {
     id: uid(), customerId: c.id, type, amount, createdAt: Date.now(), createdBy: session.userId,
     approval, status: 'active', durationMs: flowStart ? Date.now() - flowStart : null,
+    ...(gift ? { gift: true, fromFund: true } : {}),
   };
   db.txns.push(t);
   const label = `${type === 'debt' ? 'חוב' : 'תשלום'} ${fmt(amount)} · ${c.name}`;
-  audit(approval === 'override' ? 'txn_override' : 'txn_created', label, { customerId: c.id, txnId: t.id });
+  audit(gift ? 'gift_created' : approval === 'override' ? 'txn_override' : 'txn_created', label, { customerId: c.id, txnId: t.id });
   if (overLimit) audit('credit_override', `${c.name}: יתרה ${fmt(balance(c.id))} מעל תקרה ${fmt(c.creditLimit)}`, { customerId: c.id, txnId: t.id });
   save();
   return t;
@@ -459,6 +464,7 @@ VIEWS.confirm = () => {
       <div class="facing-left">
         <div class="facing-head"><div class="hello">שלום,</div><div class="name">${esc(c.name)}</div>
           <div style="margin-top:6px"><span class="pill ${isDebt ? 'debt' : 'pay'}" style="font-size:15px;padding:4px 12px">${isDebt ? 'רישום חוב חדש' : 'קבלה על תשלום'}</span></div></div>
+        ${giftNotice(c.id)}
         <div class="summary">
           <div class="cell"><div class="lbl">יתרה קודמת</div><div class="val num">${fmt(prev)}</div></div>
           <div class="op">${isDebt ? '+' : '−'}</div>
@@ -479,6 +485,7 @@ VIEWS.confirm = () => {
   const back = () => go('amount', { cid: c.id, type: view.type, input: view.backInput });
   app.querySelector('[data-cancel]').onclick = back;
   const finish = (approval) => {
+    if (approval === 'pin') unseenGifts(c.id).forEach((g) => (g.giftSeen = true)); // the customer saw the note; saved by commitTxn
     const t = commitTxn(c, { type: view.type, amount: view.amount, approval, overLimit: view.overLimit });
     const secs = t.durationMs ? ` · ${(t.durationMs / 1000).toFixed(1)} שנ׳` : '';
     showSuccess({
@@ -501,6 +508,7 @@ VIEWS.confirm = () => {
 /* ---------- recent transactions & cancellation (5.3) ---------- */
 function canCancel(t) {
   if (t.status !== 'active') return { ok: false };
+  if (t.gift && !isOwner()) return { ok: false, reason: 'מנהל בלבד' };
   const within = Date.now() - t.createdAt <= CANCEL_WINDOW_MS;
   if (within) return { ok: true, needsPin: !isOwner(), within };
   return { ok: isOwner(), needsPin: false, within, reason: 'עברו 15 דק׳ – מנהל בלבד' };
@@ -517,7 +525,9 @@ function txnRow(t, { showName = true, actions = true } = {}) {
       : `<button class="btn sm" disabled title="${esc(cc.reason || '')}">מנהל בלבד</button>`;
   }
   const status = t.status === 'cancelled' ? '<span class="pill cancel">בוטלה</span>' : '';
-  const ov = t.approval === 'override' ? ' <span class="pill warn">Override</span>' : '';
+  // Only the owner sees that a payment was anonymous help; staff see a regular payment.
+  const ov = t.gift ? (isOwner() ? ' <span class="pill pay">עזרה בסתר</span>' : '')
+    : t.approval === 'override' ? ' <span class="pill warn">Override</span>' : '';
   return `<div class="row ${t.status === 'cancelled' ? 'strike' : ''}">
     <span class="main">
       <span class="title">${showName ? esc(c?.name ?? '—') + ' · ' : ''}<span class="pill ${isDebt ? 'debt' : 'pay'}">${isDebt ? 'חוב' : 'תשלום'}</span>${ov} ${status}</span>
@@ -634,7 +644,7 @@ VIEWS.customer = () => {
     <button class="back" data-back>→ חזרה</button>
     <div class="card" style="margin-bottom:14px">
       <div class="cust-chip" style="margin-bottom:10px"><span class="avatar">${esc(initials(c.name))}</span>
-        <div style="flex:1"><div style="font-weight:800;font-size:22px">${esc(c.name)} ${c.locked ? '<span class="pill lock">נעול</span>' : ''}</div></div>
+        <div style="flex:1"><div style="font-weight: 700;font-size:22px">${esc(c.name)} ${c.locked ? '<span class="pill lock">נעול</span>' : ''}</div></div>
         <div class="bal num ${b > 0 ? 'owes' : b < 0 ? 'credit' : 'zero'}" style="font-size:26px">${fmt(b)}</div></div>
       <dl class="kv">
         <dt>טלפון</dt><dd class="num" style="text-align:right">${isOwner() ? esc(c.phone) : '···' + esc(last4(c.phone))}</dd>
@@ -750,6 +760,227 @@ VIEWS.setPin = () => {
   });
 };
 
+/* ---------- anonymous help fund ("עזרה בסתר", owner only) ----------
+ * Donor:  give (amount) → givePhone → givePin (own PIN) → giveDone (thank-you). Money goes to the fund.
+ * Owner:  fund → giftPick (customer) → giftAmount → giftApprove (owner PIN). Money leaves the fund.
+ * Anonymity: a donation and an allocation are never linked. donorId is stored but shown on no screen and
+ * written to no log; fund/give screens never show customer names, because the donor may be looking.
+ * An allocation is a payment with approval 'override' (BR-01: owner approval, logged) and gift: true. */
+const GIFT_PRESETS = [5000, 10000, 20000, 50000];
+const HEART = '<svg class="heart" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21C5 15.5 2 12 2 8.2 2 5.3 4.2 3 7 3c2 0 3.9 1.1 5 2.9C13.1 4.1 15 3 17 3c2.8 0 5 2.3 5 5.2 0 3.8-3 7.3-10 12.8z" fill="currentColor"/></svg>';
+const isToday = (t) => new Date(t).toDateString() === new Date().toDateString();
+const unseenGifts = (cid) => db.txns.filter((t) => t.gift && !t.giftSeen && t.status === 'active' && t.customerId === cid);
+const parseAmount = (raw) => (/^\d{1,5}(\.\d{1,2})?$/.test(raw.trim()) ? parseInput(raw.trim()) : 0);
+
+function fundBalance() {
+  let b = 0;
+  for (const d of db.donations) if (d.status === 'active') b += d.amount;
+  for (const t of db.txns) if (t.fromFund && t.status === 'active') b -= t.amount;
+  return b;
+}
+
+function giftNotice(cid) {
+  const gifts = unseenGifts(cid);
+  if (!gifts.length) return '';
+  const sum = gifts.reduce((s, t) => s + t.amount, 0);
+  return `<div class="gift-note" role="status">${HEART}<div><b>מישהו עזר לך ${gifts.some((t) => isToday(t.createdAt)) ? 'היום' : 'לאחרונה'}</b>
+    <span>ירדו <span class="num">${fmt(sum)}</span> מהחוב</span></div></div>`;
+}
+
+VIEWS.fund = () => {
+  if (!isOwner()) return go('home');
+  const bal = fundBalance();
+  const moves = [
+    ...db.donations.map((d) => ({ at: d.createdAt, amount: d.amount, cancelled: d.status !== 'active', donation: d })),
+    ...db.txns.filter((t) => t.fromFund).map((t) => ({ at: t.createdAt, amount: t.amount, cancelled: t.status !== 'active' })),
+  ].sort((a, b) => b.at - a.at).slice(0, 60);
+  shell('fund', `
+    <div class="card fund-card"><div class="gift-icon">${HEART}</div>
+      <div class="lbl">קופת עזרה בסתר</div><div class="val num">${fmt(bal)}</div>
+      <div class="fund-actions">
+        <button class="btn primary lg" data-give>תרומה חדשה</button>
+        <button class="btn lg" data-share ${bal > 0 ? '' : 'disabled'}>חלוקה ללקוח</button>
+      </div></div>
+    <div class="section-title">תנועות בקופה (בלי שמות)</div>
+    <div class="list">${moves.map((m) => `
+      <div class="row ${m.cancelled ? 'strike' : ''}"><span class="main">
+        <span class="title">${m.donation ? 'תרומה התקבלה' : 'חולק ללקוח'}${m.cancelled ? ' <span class="pill cancel">בוטלה</span>' : ''}</span>
+        <span class="sub">${ago(m.at)}</span></span>
+        <span class="bal amt num ${m.donation ? 'credit' : 'zero'}">${m.donation ? '+' : '−'}${fmt(m.amount)}</span>
+        ${m.donation && !m.cancelled ? `<button class="btn sm danger" data-undo="${m.donation.id}" ${bal >= m.amount ? '' : 'disabled title="הכסף כבר חולק"'}>ביטול</button>` : ''}
+      </div>`).join('') || '<div class="empty">עוד אין תרומות</div>'}</div>`);
+  app.querySelector('[data-give]').onclick = () => go('give');
+  app.querySelector('[data-share]').onclick = () => go('giftPick');
+  app.querySelectorAll('[data-undo]').forEach((b) => (b.onclick = () => {
+    const d = db.donations.find((x) => x.id === b.dataset.undo);
+    if (!d || d.status !== 'active' || fundBalance() < d.amount) return toast('הכסף כבר חולק – לא ניתן לבטל', 'err');
+    if (!confirm(`לבטל תרומה של ${fmt(d.amount)}? הפעולה תירשם ביומן.`)) return;
+    Object.assign(d, { status: 'cancelled', cancelledAt: Date.now(), cancelledBy: session.userId });
+    audit('donation_cancelled', `תרומה ${fmt(d.amount)}`);
+    save();
+    render();
+  }));
+};
+
+/* --- donor side --- */
+VIEWS.give = () => {
+  if (!isOwner()) return go('home');
+  app.innerHTML = `
+    <div class="facing"><section class="page">
+      <div class="facing-head"><div class="gift-icon">${HEART}</div><div class="name">עזרה בסתר</div>
+        <div class="hello">בחרו סכום. הוא ייכנס לקופה ויעזור למי שצריך, בלי שמות.</div></div>
+      <div class="gift-amounts">${GIFT_PRESETS.map((a) => `<button class="btn num" data-amt="${a}">${fmt(a)}</button>`).join('')}</div>
+      <form class="card" id="f" novalidate>
+        <div class="field"><label for="a">סכום אחר בש״ח</label><input id="a" inputmode="decimal" dir="ltr" style="text-align:right" autocomplete="off"></div>
+        <div class="err" id="e" role="alert"></div>
+        <button class="btn primary block" type="submit">המשך</button>
+      </form>
+      <div class="facing-foot" style="margin-top:14px"><button class="btn sm" data-back>ביטול וחזרה</button></div>
+    </section></div>`;
+  const next = (amount) => go('givePhone', { amount });
+  app.querySelectorAll('[data-amt]').forEach((b) => (b.onclick = () => next(Number(b.dataset.amt))));
+  app.querySelector('[data-back]').onclick = () => go('fund');
+  app.querySelector('#f').onsubmit = (ev) => {
+    ev.preventDefault();
+    const amount = parseAmount(app.querySelector('#a').value);
+    if (!amount) { app.querySelector('#e').textContent = 'הזינו סכום תקין'; return; }
+    next(amount);
+  };
+};
+
+// The phone picks the account and the PIN proves it: two customers may have the same 4-digit PIN.
+VIEWS.givePhone = () => {
+  if (!isOwner()) return go('home');
+  const { amount } = view;
+  app.innerHTML = `
+    <div class="facing"><section class="page">
+      <div class="facing-head"><div class="gift-icon">${HEART}</div><div class="hello">תרומה של</div><div class="name num">${fmt(amount)}</div></div>
+      <form class="card" id="f" novalidate>
+        <div class="field"><label for="p">הטלפון שלכם</label><input id="p" type="tel" inputmode="numeric" dir="ltr" style="text-align:right" autocomplete="off" value="${esc(view.phone || '')}">
+          <span class="note">הפרטים שלכם לא יוצגו למי שיקבל את העזרה</span></div>
+        <div class="err" id="e" role="alert"></div>
+        <button class="btn primary block lg" type="submit">המשך לקוד</button>
+      </form>
+      <div class="facing-foot" style="margin-top:14px"><button class="btn sm" data-back>שינוי סכום</button></div>
+    </section></div>`;
+  app.querySelector('#p').focus();
+  app.querySelector('[data-back]').onclick = () => go('give');
+  app.querySelector('#f').onsubmit = (ev) => {
+    ev.preventDefault();
+    const phone = normPhone(app.querySelector('#p').value);
+    if (!/^0\d{8,9}$/.test(phone)) { app.querySelector('#e').textContent = 'מספר טלפון לא תקין (לדוגמה 0521234567)'; return; }
+    go('givePin', { amount, phone });
+  };
+};
+
+VIEWS.givePin = () => {
+  if (!isOwner()) return go('home');
+  const { amount, phone } = view;
+  app.innerHTML = `
+    <div class="facing"><section class="page">
+      <div class="facing-head"><div class="gift-icon">${HEART}</div><div class="hello">תרומה של</div><div class="name num">${fmt(amount)}</div></div>
+      <div class="pin-title">הקישו את הקוד האישי שלכם לאישור התרומה</div>
+      <div id="pad"></div>
+      <div class="facing-foot"><button class="btn sm" data-back>חזרה</button></div>
+    </section></div>`;
+  app.querySelector('[data-back]').onclick = () => go('givePhone', { amount, phone });
+  mountPinPad(app.querySelector('#pad'), async (pin) => {
+    const donor = db.customers.find((c) => normPhone(c.phone) === phone);
+    const res = donor ? await verifyCustomerPin(donor, pin) : 'unknown';
+    // Same message for an unknown phone and a wrong PIN, so nobody can test who is a customer here.
+    if (res !== true) return donor?.locked ? res : 'הטלפון או הקוד שגויים';
+    db.donations.push({ id: uid(), donorId: donor.id, amount, createdAt: Date.now(), createdBy: session.userId, status: 'active' });
+    audit('donation_created', `תרומה ${fmt(amount)} נכנסה לקופה`); // no donor name on purpose
+    save();
+    go('giveDone', { amount, donorName: donor.name });
+    return true;
+  });
+};
+
+VIEWS.giveDone = () => {
+  app.innerHTML = `
+    <div class="gift-done" role="status">
+      <svg class="check" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="56" fill="rgba(255,255,255,.18)"/>
+        <path d="M36 62l16 16 32-34" stroke="#fff" stroke-width="10" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <div class="big">הפעולה בוצעה בהצלחה</div>
+      <div class="thanks">תודה רבה, ${esc(view.donorName)}!</div>
+      <div>התרומה שלך, <span class="num">${fmt(view.amount)}</span>, נכנסה לקופה.</div>
+      <button class="btn lg" data-done>סיום</button>
+    </div>`;
+  app.querySelector('[data-done]').onclick = () => go('fund');
+};
+
+/* --- owner side --- */
+VIEWS.giftPick = () => {
+  if (!isOwner()) return go('home');
+  const rows = db.customers.filter((c) => balance(c.id) > 0).sort((a, b) => balance(b.id) - balance(a.id));
+  shell('fund', `
+    <button class="back" data-back>→ חזרה לקופה</button>
+    <h2>למי לעזור?</h2>
+    <div class="hint" style="margin-top:-6px">בקופה <span class="num">${fmt(fundBalance())}</span> · רק אתם רואים את הרשימה</div>
+    <div class="list">${rows.map((c) => customerRow(c)).join('') || '<div class="empty">אין לקוחות עם חוב</div>'}</div>`);
+  app.querySelector('[data-back]').onclick = () => go('fund');
+  app.querySelectorAll('[data-pick]').forEach((b) => (b.onclick = () => go('giftAmount', { cid: b.dataset.pick })));
+};
+
+VIEWS.giftAmount = () => {
+  const c = custById(view.cid);
+  if (!isOwner() || !c) return go('home');
+  const { cid } = view;
+  const max = Math.min(fundBalance(), balance(cid));
+  if (max <= 0) return go('fund');
+  shell('fund', `
+    <button class="back" data-back>→ בחירת לקוח אחר</button>
+    <div class="facing-head"><div class="hello">עזרה בסתר עבור</div><div class="name">${esc(c.name)}</div>
+      <div class="hello">חוב <span class="num">${fmt(balance(cid))}</span> · בקופה <span class="num">${fmt(fundBalance())}</span></div></div>
+    <form class="card" id="f" novalidate>
+      <div class="field"><label for="a">כמה להוריד מהחוב? (עד <span class="num">${fmt(max)}</span>)</label>
+        <input id="a" inputmode="decimal" dir="ltr" style="text-align:right" autocomplete="off" value="${(view.amount || max) / 100}"></div>
+      <div class="err" id="e" role="alert"></div>
+      <button class="btn primary block lg" type="submit">המשך</button>
+    </form>`);
+  app.querySelector('[data-back]').onclick = () => go('giftPick');
+  app.querySelector('#f').onsubmit = (ev) => {
+    ev.preventDefault();
+    const amount = parseAmount(app.querySelector('#a').value);
+    if (!amount || amount > max) { app.querySelector('#e').textContent = `הזינו סכום עד ${fmt(max)}`; return; }
+    go('giftApprove', { cid, amount });
+  };
+};
+
+VIEWS.giftApprove = () => {
+  const c = custById(view.cid);
+  if (!isOwner() || !c) return go('home');
+  const { amount, cid } = view;
+  const prev = balance(cid);
+  shell('fund', `
+    <button class="back" data-back>→ שינוי סכום</button>
+    <div class="facing-head"><div class="hello">עזרה בסתר עבור</div><div class="name">${esc(c.name)}</div></div>
+    <div class="summary">
+      <div class="cell"><div class="lbl">חוב היום</div><div class="val num">${fmt(prev)}</div></div>
+      <div class="op">−</div>
+      <div class="cell mid pay"><div class="lbl">מהקופה</div><div class="val num">${fmt(amount)}</div></div>
+      <div class="op">=</div>
+      <div class="cell new"><div class="lbl">חוב חדש</div><div class="val num">${fmt(prev - amount)}</div></div>
+    </div>
+    <div class="pin-title">הקישו קוד מנהל לאישור</div>
+    <div id="pad"></div>`);
+  app.querySelector('[data-back]').onclick = () => go('giftAmount', { cid, amount });
+  mountPinPad(app.querySelector('#pad'), async (pin) => {
+    if (!(await checkPin(me(), pin))) {
+      audit('pin_failed', 'קוד מנהל שגוי באישור עזרה בסתר');
+      save();
+      return 'קוד מנהל שגוי';
+    }
+    // Re-read: another device may have changed the data meanwhile.
+    if (balance(cid) < amount || fundBalance() < amount) return 'החוב או הקופה השתנו – בחרו סכום מחדש';
+    flowStart = null;
+    commitTxn(custById(cid), { type: 'payment', amount, approval: 'override', gift: true });
+    showSuccess({ big: 'העזרה נרשמה', small: `${esc(c.name)} · חוב חדש ${fmt(balance(cid))}`, then: () => go('customer', { cid }) });
+    return true;
+  });
+};
+
 /* ---------- owner: balances report + premium teaser ---------- */
 VIEWS.report = () => {
   if (!isOwner()) return go('home');
@@ -811,8 +1042,8 @@ async function boot() {
   // Multi-device simulation: another tab/device wrote → refresh passive screens.
   window.addEventListener('storage', (e) => {
     if (e.key !== STORE_KEY || !e.newValue) return;
-    db = JSON.parse(e.newValue);
-    if (['recent', 'customers', 'customer', 'report', 'audit'].includes(view.name)) render();
+    db = upgrade(JSON.parse(e.newValue));
+    if (['recent', 'customers', 'customer', 'report', 'audit', 'fund'].includes(view.name)) render();
     else if (view.name === 'home') {
       const q = app.querySelector('#q');
       if (q && !q.value) render();
